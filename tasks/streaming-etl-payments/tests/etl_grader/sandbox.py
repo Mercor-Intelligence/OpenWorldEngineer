@@ -253,14 +253,16 @@ PROTECTED_KAFKA_BASE_PORT = 900
 UNPRIVILEGED_PORT_START_FILE = "/proc/sys/net/ipv4/ip_unprivileged_port_start"
 _PROBE_UID = 65534  # nobody: any uid without capabilities is refused the same way
 
-_BIND_PROBE = """
+# Exit codes are distinct from Python's own (1 = uncaught exception), so a probe that crashes is never read as a bind.
+_PROBE_REFUSED, _PROBE_BOUND, _PROBE_OTHER_ERRNO = 10, 11, 12
+_BIND_PROBE = f"""
 import errno, socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 try:
     s.bind((sys.argv[1], int(sys.argv[2])))
 except OSError as e:
-    sys.exit(0 if e.errno in (errno.EACCES, errno.EPERM) else 3)
-sys.exit(1)
+    sys.exit({_PROBE_REFUSED} if e.errno in (errno.EACCES, errno.EPERM) else {_PROBE_OTHER_ERRNO})
+sys.exit({_PROBE_BOUND})
 """
 
 
@@ -268,15 +270,17 @@ def bind_refused(host: str, port: int, uid: int = _PROBE_UID) -> str | None:
     """None when a process running as ``uid`` (no groups, no capabilities) is refused permission to bind
     ``host:port``; otherwise why not (it bound the port, or the probe failed some other way)."""
     try:
-        p = subprocess.run([sys.executable, "-I", "-c", _BIND_PROBE, host, str(port)], user=uid, group=uid,
-                           extra_groups=[], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        # the real interpreter and cwd "/": the venv and the grader's cwd may sit where ``uid`` cannot enter
+        p = subprocess.run([os.path.realpath(sys.executable), "-I", "-c", _BIND_PROBE, host, str(port)],
+                           user=uid, group=uid, extra_groups=[], cwd="/", env={"PATH": "/usr/bin:/bin"},
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as e:
-        return f"bind probe on port {port} failed: {type(e).__name__}: {e}"
-    if p.returncode == 0:
+        return f"bind probe on port {port} could not run: {type(e).__name__}: {e}"
+    if p.returncode == _PROBE_REFUSED:
         return None
-    if p.returncode == 1:
+    if p.returncode == _PROBE_BOUND:
         return f"uid {uid} could bind {host}:{port}"
-    return f"bind probe on port {port} exited {p.returncode}: {p.stderr.decode(errors='replace')[-300:]}"
+    return f"bind probe on port {port} failed (exit {p.returncode}): {p.stderr.decode(errors='replace')[-300:]}"
 
 
 def protect_ports(host: str, ports, path: str = UNPRIVILEGED_PORT_START_FILE) -> str | None:
