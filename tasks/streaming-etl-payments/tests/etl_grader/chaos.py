@@ -155,9 +155,12 @@ from . import secrets as S
 
 __all__ = ["FaultLog", "FaultAction", "StepSchedule", "ChaosPlan", "ChaosExecutor", "DISRUPTIVE", "read_faults",
            "hold_windows", "HOLD_SUBMISSION_DOWN", "HOLD_BROKER_DOWN", "HOLD_LEADER_MOVE", "KAFKA_HOLD_REASONS",
-           "DRAIN_QUEUE_FLOOR", "OUTPUT_IDENTS"]
+           "DRAIN_QUEUE_FLOOR", "OUTPUT_IDENTS", "SUBMISSION_HELD_PORT"]
 
 DISRUPTIVE = ("kill", "kill_on_commit", "node_loss")
+# In a broker restart failure only when the socket listening on one of the broker's ports belongs to the submission
+# user (``_restart_broker``); ``main._ramp_errors`` then charges the failure to the submission instead of a rerun.
+SUBMISSION_HELD_PORT = "port held by the submission"
 HOLD_SUBMISSION_DOWN = "submission_down"
 HOLD_BROKER_DOWN = "kafka_broker_down"
 HOLD_LEADER_MOVE = "kafka_leader_move"
@@ -546,8 +549,9 @@ class ChaosExecutor:
                  pool=None, identities=("agent",), serving_timeout_s: float = 60.0,
                  drain_cap_factor: float = DRAIN_CAP_FACTOR, drain_cap_s: float = DRAIN_CAP_S,
                  drain_queue_floor: int = DRAIN_QUEUE_FLOOR, drain_poll_s: float = DRAIN_POLL_S, commits_path=None,
-                 broker_ready_timeout_s: float = BROKER_READY_TIMEOUT_S):
+                 broker_ready_timeout_s: float = BROKER_READY_TIMEOUT_S, submission_uid: int | None = None):
         self.log = fault_log
+        self.submission_uid = submission_uid
         self.broker_ready_timeout_s = float(broker_ready_timeout_s)
         self.commits_path = Path(commits_path) if commits_path else None
         self.koc_poll_s = KILL_ON_COMMIT_POLL_S
@@ -725,6 +729,9 @@ class ChaosExecutor:
                 info = self.kafka.restart_broker(broker, down_s=down_s, sig=sig, timeout_s=self.broker_ready_timeout_s)
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"
+                held = self._submission_held_ports(broker)
+                if held:
+                    err = f"{SUBMISSION_HELD_PORT} (uid {self.submission_uid}, ports {held}): {err}"
                 self.log.log("broker_restart_done", **base, error=err)
                 self.log.close_hold(hid, HOLD_BROKER_DOWN, t0, broker=broker, step=step, sig=sig, error=err,
                                     cause=f"broker {broker} {sig} restart failed")
@@ -757,6 +764,19 @@ class ChaosExecutor:
         finally:
             if down:
                 self._undown()
+
+    def _submission_held_ports(self, broker: int) -> list[int]:
+        """Ports of ``broker`` with a listening socket owned by the submission user (none without a sandbox user)."""
+        if self.submission_uid is None or self.kafka is None:
+            return []
+        from .sandbox import listening_uids
+
+        ports = [self.kafka.client_port(broker), self.kafka.controller_port(broker), self.kafka.internal_port(broker)]
+        try:
+            owners = listening_uids(ports)
+        except Exception:  # noqa: BLE001 - no evidence: the failure stays the grader's
+            return []
+        return [p for p in ports if self.submission_uid in owners.get(p, ())]
 
     def _undown(self) -> None:
         with self._down_lock:
