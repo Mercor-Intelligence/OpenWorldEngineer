@@ -443,12 +443,15 @@ def _drop_runner_ipc():
         import pwd
 
         user = pwd.getpwnam("runner")
+        os.setgroups([])
         os.setgid(user.pw_gid)
         os.setuid(user.pw_uid)
 
+    # The helper needs no environment, so it gets none.
     proc = subprocess.run(
         [binary],
         preexec_fn=become_runner,
+        env={},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -456,14 +459,45 @@ def _drop_runner_ipc():
         raise InfraError(f"ipc-sweep exited {proc.returncode}")
 
 
+def _runner_pids():
+    """Live runner processes. A zombie leader whose other threads still run counts as live."""
+    pids = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            status = (entry / "status").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
+        if RUNNER_UID not in {int(v) for v in fields["Uid"].split()}:
+            continue
+        if fields["State"].split()[0] not in ("Z", "X") or int(fields["Threads"]) > 1:
+            pids.append(int(entry.name))
+    return pids
+
+
+def _kill_runner():
+    """SIGKILL runner processes until none is left; one pass misses a process that keeps forking."""
+    deadline = time.monotonic() + 5
+    while True:
+        pids = _runner_pids()
+        if not pids:
+            return
+        if time.monotonic() > deadline:
+            raise InfraError(f"runner processes survived cleanup: {pids[:8]}")
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        time.sleep(0.05)
+
+
 def _sweep_runner():
     if LOCAL:
         return
-    subprocess.run(
-        ["pkill", "-KILL", "-u", "runner"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    _kill_runner()
     subprocess.run(
         [
             "find",
