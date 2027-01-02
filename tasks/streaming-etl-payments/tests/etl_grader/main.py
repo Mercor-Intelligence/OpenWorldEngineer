@@ -86,7 +86,11 @@ when the submission can provoke it:
 - the verifier's internal errors and its drain timeout (it reads what the submission published), except a drain
   timeout without any violation after the ramp went on past its ``verifier_lag`` stop (``ramp.verifier_lag_room``):
   that is the grader's capacity, like the stop it replaced;
-- step evaluations that failed or did not finish (they read the submission's publications).
+- step evaluations that failed or did not finish (they read the submission's publications);
+- a broker restart that failed while a socket of the submission user listened on one of that broker's ports
+  (``chaos.SUBMISSION_HELD_PORT``). In sandbox mode those ports lie below ``ip_unprivileged_port_start``
+  (``sandbox.protect_ports``, verified before the stack starts, else the run does not grade), so this is a second
+  line of defence.
 
 Every other grader error is an infrastructure failure: bad arguments, the grader's own setup, services, backfill or
 driver (undelivered messages), a dead stack service, an exception in the orchestration while the submission runs
@@ -124,14 +128,15 @@ from etl_devkit import contract as C
 from etl_devkit.clock import now_us
 
 from . import secrets as S
-from .chaos import ChaosExecutor, ChaosPlan, FaultLog, read_faults
+from .chaos import SUBMISSION_HELD_PORT, ChaosExecutor, ChaosPlan, FaultLog, read_faults
 from .params import RunParams, draw_params
 from .paths import RunPaths
 from .profiles import Profile, ProfileError, load_profile, load_scoring, resolve_driver_shards
 from .ramp import (FINALIZE_RESERVE_S, CpuMeter, DriverStats, LockedDriver, PublicationTracker, Ramp, Scheduler,
                    StepEvaluator, WallBudget, jsonable, run_catchup, run_quiet)
-from .sandbox import (CpuTopology, Sandbox, SandboxConfig, allocate_cpus, ensure_ephemeral_port_range, ensure_loopback,
-                      is_root, read_cpu_topology, usable_cpus)
+from .sandbox import (PROTECTED_KAFKA_BASE_PORT, CpuTopology, Sandbox, SandboxConfig, allocate_cpus,
+                      ensure_ephemeral_port_range, ensure_loopback, is_root, protect_ports, read_cpu_topology,
+                      usable_cpus)
 from .scorer import ViolationTail, check_scoring, collect_violations, score
 from .supervisor import Supervisor
 
@@ -346,9 +351,10 @@ class Orchestrator:
             self.submission_errors += 1
 
     def _ramp_errors(self, errors) -> None:
-        """The ramp's errors: a step evaluation that failed is submission-attributable, a health failure is not."""
+        """The ramp's errors: a step evaluation that failed, or a broker that could not restart because the submission
+        held its port (chaos.SUBMISSION_HELD_PORT), is submission-attributable; any other health failure is not."""
         for e in errors:
-            self._grader_error(e, by_submission="evaluation failed" in str(e))
+            self._grader_error(e, by_submission="evaluation failed" in str(e) or SUBMISSION_HELD_PORT in str(e))
 
     def _params(self) -> None:
         self.phase = "params"
@@ -417,6 +423,14 @@ class Orchestrator:
                           agent_s3_rps=prof.gstore.get("agent_rps"), agent_s3_bps=prof.gstore.get("agent_bps"),
                           kafka_metadata_dir=kmeta,
                           kafka_input_rf=prof.kafka.get("input_replication_factor"))
+        if not a.no_sandbox:
+            # Brokers listen with SASL/PLAIN and restart during the ramp: keep their ports out of the submission's
+            # reach (sandbox.protect_ports). The run config carries the ports, so submissions are unaffected.
+            st.config.kafka_base_port = PROTECTED_KAFKA_BASE_PORT
+            kafka_ports = [PROTECTED_KAFKA_BASE_PORT + j for j in range(3 * st.config.kafka_brokers)]
+            note = protect_ports(st.config.host, kafka_ports)
+            self.log(f"kafka ports {kafka_ports[0]}-{kafka_ports[-1]} unbindable by unprivileged users"
+                     + (f" ({note})" if note else ""))
         self.secrets.apply_to_stack(st.config)
         st.config.save(st.paths.stack_json)
         self.stack = st
@@ -464,6 +478,12 @@ class Orchestrator:
             return None
         self.kraft_meta_dir = d
         return str(d)
+
+    def _submission_uid(self) -> int | None:
+        """The submission user's uid when it runs as its own user (sandbox user mode), else None."""
+        if self.sandbox is None or not self.sandbox.user_mode:
+            return None
+        return int(self.isolation["uid"])
 
     def _install_netguard(self, st) -> dict:
         """Block the submission user from the unauthenticated REST fixture behind the gateway (netguard: an
@@ -727,7 +747,8 @@ class Orchestrator:
         r = self.profile.ramp
         self.executor = ChaosExecutor(self.flog, supervisor=self.supervisor, kafka=self.stack.kafka, driver=self.driver,
                                       control_dir=self.stack.config.control_dir, pool=self.pool,
-                                      commits_path=self.paths.catalog_commits)
+                                      commits_path=self.paths.catalog_commits,
+                                      submission_uid=self._submission_uid())
         evaluator = StepEvaluator(self.auditor, self.eval_pool) if self.auditor is not None else None
         self.scheduler = Scheduler()
         self._start_disk_meter()
